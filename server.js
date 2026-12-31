@@ -27,9 +27,42 @@ app.use((req, res, next) => {
 app.use(express.json());
 app.use(express.static(__dirname));
 
-// --- Persistent User Accounts & Sessions ---
+// --- Persistent User Accounts & Sessions (PostgreSQL on Render, JSON fallback locally) ---
 const USERS_FILE = path.join(__dirname, 'users.json');
 const SESSIONS_FILE = path.join(__dirname, 'sessions.json');
+
+let pool = null;
+if (process.env.DATABASE_URL) {
+  const { Pool } = require('pg');
+  const needsSsl =
+    /\.render\.com/i.test(process.env.DATABASE_URL) ||
+    /sslmode=require/i.test(process.env.DATABASE_URL);
+  pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: needsSsl ? { rejectUnauthorized: false } : false
+  });
+}
+
+async function initDatabase() {
+  if (!pool) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      user_key TEXT PRIMARY KEY,
+      username TEXT NOT NULL,
+      salt TEXT NOT NULL,
+      hash TEXT NOT NULL,
+      created_at BIGINT NOT NULL
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS sessions (
+      token TEXT PRIMARY KEY,
+      username TEXT NOT NULL,
+      created_at BIGINT NOT NULL
+    );
+  `);
+  console.log('PostgreSQL users & sessions tablolari hazir.');
+}
 
 function loadJson(filePath, fallback) {
   try {
@@ -46,10 +79,9 @@ function saveJson(filePath, data) {
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
 }
 
-// usersDb: { [lowercaseUsername]: { username, salt, hash, createdAt } }
-const usersDb = loadJson(USERS_FILE, {});
-// sessionsDb: { [token]: { username, createdAt } }
-const sessionsDb = loadJson(SESSIONS_FILE, {});
+// Local JSON fallback stores
+const usersDb = pool ? {} : loadJson(USERS_FILE, {});
+const sessionsDb = pool ? {} : loadJson(SESSIONS_FILE, {});
 
 function hashPassword(password, salt) {
   return crypto.scryptSync(password, salt, 64).toString('hex');
@@ -62,11 +94,61 @@ function verifyPassword(password, salt, storedHash) {
   return crypto.timingSafeEqual(derived, stored);
 }
 
-function createSession(username) {
+async function findUserByKey(key) {
+  if (pool) {
+    const res = await pool.query('SELECT username, salt, hash FROM users WHERE user_key = $1', [key]);
+    return res.rows[0] || null;
+  }
+  return usersDb[key] || null;
+}
+
+async function saveUser(key, username, salt, hash) {
+  const now = Date.now();
+  if (pool) {
+    await pool.query(
+      'INSERT INTO users (user_key, username, salt, hash, created_at) VALUES ($1, $2, $3, $4, $5)',
+      [key, username, salt, hash, now]
+    );
+    return;
+  }
+  usersDb[key] = { username, salt, hash, createdAt: now };
+  saveJson(USERS_FILE, usersDb);
+}
+
+async function createSession(username) {
   const token = crypto.randomBytes(32).toString('hex');
-  sessionsDb[token] = { username, createdAt: Date.now() };
+  const now = Date.now();
+  if (pool) {
+    await pool.query(
+      'INSERT INTO sessions (token, username, created_at) VALUES ($1, $2, $3)',
+      [token, username, now]
+    );
+    return token;
+  }
+  sessionsDb[token] = { username, createdAt: now };
   saveJson(SESSIONS_FILE, sessionsDb);
   return token;
+}
+
+async function findSession(token) {
+  if (!token) return null;
+  if (pool) {
+    const res = await pool.query('SELECT username FROM sessions WHERE token = $1', [token]);
+    return res.rows[0] || null;
+  }
+  return sessionsDb[token] || null;
+}
+
+async function deleteSession(token) {
+  if (!token) return;
+  if (pool) {
+    await pool.query('DELETE FROM sessions WHERE token = $1', [token]);
+    return;
+  }
+  if (sessionsDb[token]) {
+    delete sessionsDb[token];
+    saveJson(SESSIONS_FILE, sessionsDb);
+  }
 }
 
 function getTokenFromReq(req) {
@@ -82,61 +164,78 @@ function normalizeUserKey(raw) {
     .replace(/\u0307/g, '');
 }
 
-app.post('/api/auth/register', (req, res) => {
-  const rawUser = String(req.body?.username || '').trim();
-  const password = String(req.body?.password || '');
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const rawUser = String(req.body?.username || '').trim();
+    const password = String(req.body?.password || '');
 
-  if (rawUser.length < 3 || rawUser.length > 24) {
-    return res.status(400).json({ error: 'Kullanıcı adı 3 ile 24 karakter arasında olmalıdır.' });
+    if (rawUser.length < 3 || rawUser.length > 24) {
+      return res.status(400).json({ error: 'Kullanıcı adı 3 ile 24 karakter arasında olmalıdır.' });
+    }
+    if (password.length < 4) {
+      return res.status(400).json({ error: 'Şifre en az 4 karakter olmalıdır.' });
+    }
+
+    const key = normalizeUserKey(rawUser);
+    const existing = await findUserByKey(key);
+    if (existing) {
+      return res.status(409).json({ error: 'Bu kullanıcı adı zaten alınmış.' });
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = hashPassword(password, salt);
+    await saveUser(key, rawUser, salt, hash);
+
+    const token = await createSession(rawUser);
+    res.json({ token, username: rawUser });
+  } catch (err) {
+    console.error('Register error:', err);
+    res.status(500).json({ error: 'Sunucu hatası oluştu.' });
   }
-  if (password.length < 4) {
-    return res.status(400).json({ error: 'Şifre en az 4 karakter olmalıdır.' });
-  }
-
-  const key = normalizeUserKey(rawUser);
-  if (usersDb[key]) {
-    return res.status(409).json({ error: 'Bu kullanıcı adı zaten alınmış.' });
-  }
-
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = hashPassword(password, salt);
-  usersDb[key] = { username: rawUser, salt, hash, createdAt: Date.now() };
-  saveJson(USERS_FILE, usersDb);
-
-  const token = createSession(rawUser);
-  res.json({ token, username: rawUser });
 });
 
-app.post('/api/auth/login', (req, res) => {
-  const rawUser = String(req.body?.username || '').trim();
-  const password = String(req.body?.password || '');
-  const key = normalizeUserKey(rawUser);
-  const user = usersDb[key];
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const rawUser = String(req.body?.username || '').trim();
+    const password = String(req.body?.password || '');
+    const key = normalizeUserKey(rawUser);
+    const user = await findUserByKey(key);
 
-  if (!user || !verifyPassword(password, user.salt, user.hash)) {
-    return res.status(401).json({ error: 'Kullanıcı adı veya şifre hatalı.' });
+    if (!user || !verifyPassword(password, user.salt, user.hash)) {
+      return res.status(401).json({ error: 'Kullanıcı adı veya şifre hatalı.' });
+    }
+
+    const token = await createSession(user.username);
+    res.json({ token, username: user.username });
+  } catch (err) {
+    console.error('Login error:', err);
+    res.status(500).json({ error: 'Sunucu hatası oluştu.' });
   }
-
-  const token = createSession(user.username);
-  res.json({ token, username: user.username });
 });
 
-app.get('/api/auth/me', (req, res) => {
-  const token = getTokenFromReq(req);
-  const sess = token && sessionsDb[token];
-  if (!sess) {
-    return res.status(401).json({ error: 'Oturum geçersiz.' });
+app.get('/api/auth/me', async (req, res) => {
+  try {
+    const token = getTokenFromReq(req);
+    const sess = await findSession(token);
+    if (!sess) {
+      return res.status(401).json({ error: 'Oturum geçersiz.' });
+    }
+    res.json({ username: sess.username });
+  } catch (err) {
+    console.error('Auth me error:', err);
+    res.status(500).json({ error: 'Sunucu hatası oluştu.' });
   }
-  res.json({ username: sess.username });
 });
 
-app.post('/api/auth/logout', (req, res) => {
-  const token = getTokenFromReq(req);
-  if (token && sessionsDb[token]) {
-    delete sessionsDb[token];
-    saveJson(SESSIONS_FILE, sessionsDb);
+app.post('/api/auth/logout', async (req, res) => {
+  try {
+    const token = getTokenFromReq(req);
+    await deleteSession(token);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Logout error:', err);
+    res.status(500).json({ error: 'Sunucu hatası oluştu.' });
   }
-  res.json({ ok: true });
 });
 
 const PORT = process.env.PORT || 3000;
@@ -175,7 +274,7 @@ function broadcastRooms() {
 }
 
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', rooms: rooms.size, onlineUsers: onlineUsers.size });
+  res.json({ status: 'ok', db: pool ? 'postgres' : 'json', rooms: rooms.size, onlineUsers: onlineUsers.size });
 });
 
 // One-click desktop launcher download pre-configured with this server's public URL
@@ -455,6 +554,13 @@ io.on('connection', (socket) => {
   });
 });
 
-server.listen(PORT, () => {
-  console.log(`Sesli sohbet sinyalleşme sunucusu http://localhost:${PORT} üzerinde çalışıyor`);
-});
+initDatabase()
+  .then(() => {
+    server.listen(PORT, () => {
+      console.log(`Sesli sohbet sinyalleşme sunucusu http://localhost:${PORT} üzerinde çalışıyor (db: ${pool ? 'postgres' : 'json'})`);
+    });
+  })
+  .catch((err) => {
+    console.error('Veritabani baslatma hatasi:', err);
+    process.exit(1);
+  });
