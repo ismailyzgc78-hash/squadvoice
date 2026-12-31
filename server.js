@@ -75,6 +75,13 @@ function getTokenFromReq(req) {
   return '';
 }
 
+function normalizeUserKey(raw) {
+  return String(raw || '')
+    .trim()
+    .toLocaleLowerCase('tr-TR')
+    .replace(/\u0307/g, '');
+}
+
 app.post('/api/auth/register', (req, res) => {
   const rawUser = String(req.body?.username || '').trim();
   const password = String(req.body?.password || '');
@@ -86,7 +93,7 @@ app.post('/api/auth/register', (req, res) => {
     return res.status(400).json({ error: 'Şifre en az 4 karakter olmalıdır.' });
   }
 
-  const key = rawUser.toLowerCase();
+  const key = normalizeUserKey(rawUser);
   if (usersDb[key]) {
     return res.status(409).json({ error: 'Bu kullanıcı adı zaten alınmış.' });
   }
@@ -103,7 +110,7 @@ app.post('/api/auth/register', (req, res) => {
 app.post('/api/auth/login', (req, res) => {
   const rawUser = String(req.body?.username || '').trim();
   const password = String(req.body?.password || '');
-  const key = rawUser.toLowerCase();
+  const key = normalizeUserKey(rawUser);
   const user = usersDb[key];
 
   if (!user || !verifyPassword(password, user.salt, user.hash)) {
