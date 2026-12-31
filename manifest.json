@@ -1,0 +1,17 @@
+{
+  "name": "SquadVoice — Oyun Sesli Sohbet",
+  "short_name": "SquadVoice",
+  "description": "Arkadaşlarınla oyun oynarken düşük gecikmeli sesli sohbet ve ekran paylaşımı",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1e1f22",
+  "theme_color": "#5865f2",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

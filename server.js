@@ -1,0 +1,453 @@
+const express = require('express');
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { Server } = require('socket.io');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, {
+  maxHttpBufferSize: 4 * 1024 * 1024, // up to 4MB for chat image attachments
+  cors: {
+    origin: '*',
+    methods: ['GET', 'POST']
+  }
+});
+
+// Block direct HTTP access to auth data files
+app.use((req, res, next) => {
+  const lower = req.path.toLowerCase();
+  if (lower.endsWith('users.json') || lower.endsWith('sessions.json')) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  next();
+});
+
+app.use(express.json());
+app.use(express.static(__dirname));
+
+// --- Persistent User Accounts & Sessions ---
+const USERS_FILE = path.join(__dirname, 'users.json');
+const SESSIONS_FILE = path.join(__dirname, 'sessions.json');
+
+function loadJson(filePath, fallback) {
+  try {
+    if (fs.existsSync(filePath)) {
+      return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    }
+  } catch {
+    // fallback if corrupt
+  }
+  return fallback;
+}
+
+function saveJson(filePath, data) {
+  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+}
+
+// usersDb: { [lowercaseUsername]: { username, salt, hash, createdAt } }
+const usersDb = loadJson(USERS_FILE, {});
+// sessionsDb: { [token]: { username, createdAt } }
+const sessionsDb = loadJson(SESSIONS_FILE, {});
+
+function hashPassword(password, salt) {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function verifyPassword(password, salt, storedHash) {
+  const derived = crypto.scryptSync(password, salt, 64);
+  const stored = Buffer.from(storedHash, 'hex');
+  if (derived.length !== stored.length) return false;
+  return crypto.timingSafeEqual(derived, stored);
+}
+
+function createSession(username) {
+  const token = crypto.randomBytes(32).toString('hex');
+  sessionsDb[token] = { username, createdAt: Date.now() };
+  saveJson(SESSIONS_FILE, sessionsDb);
+  return token;
+}
+
+function getTokenFromReq(req) {
+  const auth = req.headers.authorization || '';
+  if (auth.startsWith('Bearer ')) return auth.slice(7).trim();
+  return '';
+}
+
+app.post('/api/auth/register', (req, res) => {
+  const rawUser = String(req.body?.username || '').trim();
+  const password = String(req.body?.password || '');
+
+  if (rawUser.length < 3 || rawUser.length > 24) {
+    return res.status(400).json({ error: 'Kullanıcı adı 3 ile 24 karakter arasında olmalıdır.' });
+  }
+  if (password.length < 4) {
+    return res.status(400).json({ error: 'Şifre en az 4 karakter olmalıdır.' });
+  }
+
+  const key = rawUser.toLowerCase();
+  if (usersDb[key]) {
+    return res.status(409).json({ error: 'Bu kullanıcı adı zaten alınmış.' });
+  }
+
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = hashPassword(password, salt);
+  usersDb[key] = { username: rawUser, salt, hash, createdAt: Date.now() };
+  saveJson(USERS_FILE, usersDb);
+
+  const token = createSession(rawUser);
+  res.json({ token, username: rawUser });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const rawUser = String(req.body?.username || '').trim();
+  const password = String(req.body?.password || '');
+  const key = rawUser.toLowerCase();
+  const user = usersDb[key];
+
+  if (!user || !verifyPassword(password, user.salt, user.hash)) {
+    return res.status(401).json({ error: 'Kullanıcı adı veya şifre hatalı.' });
+  }
+
+  const token = createSession(user.username);
+  res.json({ token, username: user.username });
+});
+
+app.get('/api/auth/me', (req, res) => {
+  const token = getTokenFromReq(req);
+  const sess = token && sessionsDb[token];
+  if (!sess) {
+    return res.status(401).json({ error: 'Oturum geçersiz.' });
+  }
+  res.json({ username: sess.username });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const token = getTokenFromReq(req);
+  if (token && sessionsDb[token]) {
+    delete sessionsDb[token];
+    saveJson(SESSIONS_FILE, sessionsDb);
+  }
+  res.json({ ok: true });
+});
+
+const PORT = process.env.PORT || 3000;
+
+// rooms: Map<roomId, Map<socketId, UserVoiceState>>
+const rooms = new Map([
+  ['genel', new Map()],
+  ['oyun-1', new Map()],
+  ['muhabbet', new Map()]
+]);
+
+// onlineUsers: Map<socketId, { id, username, status, activity, roomId }>
+const onlineUsers = new Map();
+
+const DEFAULT_ROOMS = new Set(['genel', 'oyun-1', 'muhabbet']);
+
+function getRoomList() {
+  return Array.from(rooms.entries()).map(([id, users]) => ({
+    id,
+    count: users.size,
+    users: Array.from(users.values()).map((u) => ({
+      id: u.id,
+      username: u.username,
+      muted: u.muted,
+      deafened: u.deafened,
+      sharingScreen: u.sharingScreen,
+      cameraOn: u.cameraOn,
+      status: u.status,
+      activity: u.activity
+    }))
+  }));
+}
+
+function broadcastRooms() {
+  io.emit('rooms-updated', getRoomList());
+}
+
+app.get('/health', (_req, res) => {
+  res.json({ status: 'ok', rooms: rooms.size, onlineUsers: onlineUsers.size });
+});
+
+// One-click desktop launcher download pre-configured with this server's public URL
+app.get('/api/download-app', (req, res) => {
+  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+  const host = req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`;
+  const appUrl = `${proto}://${host}`;
+  const cmdContent = [
+    '@echo off',
+    'title SquadVoice',
+    `start "" msedge.exe --app=${appUrl} --window-size=1120,740`,
+    'if errorlevel 1 (',
+    `  start "" chrome.exe --app=${appUrl} --window-size=1120,740`,
+    ')',
+    'if errorlevel 1 (',
+    `  start "" ${appUrl}`,
+    ')',
+    'exit'
+  ].join('\r\n');
+
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Content-Disposition', 'attachment; filename="SquadVoice.cmd"');
+  res.send(cmdContent);
+});
+
+io.on('connection', (socket) => {
+  let currentRoom = null;
+
+  onlineUsers.set(socket.id, {
+    id: socket.id,
+    username: 'Oyuncu',
+    status: 'online',
+    activity: '',
+    roomId: null
+  });
+
+  socket.emit('rooms-updated', getRoomList());
+
+  // Ping measurement
+  socket.on('ping-check', (sentAt, cb) => {
+    if (typeof cb === 'function') cb(sentAt);
+  });
+
+  socket.on('register-user', ({ username, status, activity }) => {
+    const cleanName = String(username || 'Oyuncu').trim().slice(0, 24) || 'Oyuncu';
+    const cleanStatus = ['online', 'idle', 'dnd'].includes(status) ? status : 'online';
+    const cleanActivity = String(activity || '').trim().slice(0, 40);
+
+    const record = onlineUsers.get(socket.id) || { id: socket.id, roomId: currentRoom };
+    record.username = cleanName;
+    record.status = cleanStatus;
+    record.activity = cleanActivity;
+    onlineUsers.set(socket.id, record);
+
+    if (currentRoom && rooms.has(currentRoom)) {
+      const roomUser = rooms.get(currentRoom).get(socket.id);
+      if (roomUser) {
+        roomUser.username = cleanName;
+        roomUser.status = cleanStatus;
+        roomUser.activity = cleanActivity;
+        socket.to(currentRoom).emit('user-profile-updated', {
+          id: socket.id,
+          username: cleanName,
+          status: cleanStatus,
+          activity: cleanActivity
+        });
+        broadcastRooms();
+      }
+    }
+  });
+
+  socket.on('search-users', ({ query }) => {
+    const q = String(query || '').trim().toLowerCase();
+    const results = [];
+    for (const user of onlineUsers.values()) {
+      if (user.id === socket.id) continue;
+      if (!q || user.username.toLowerCase().includes(q)) {
+        results.push({
+          id: user.id,
+          username: user.username,
+          status: user.status,
+          activity: user.activity,
+          roomId: user.roomId
+        });
+      }
+    }
+    socket.emit('search-results', { query: q, results });
+  });
+
+  socket.on('send-request', ({ to, type, roomId }) => {
+    const sender = onlineUsers.get(socket.id);
+    const target = onlineUsers.get(to);
+    if (!sender || !target) {
+      socket.emit('request-feedback', { ok: false, message: 'Kullanıcı çevrimdışı.' });
+      return;
+    }
+
+    const reqType = type === 'room-invite' ? 'room-invite' : 'friend';
+    io.to(to).emit('incoming-request', {
+      requestId: `${socket.id}-${Date.now()}`,
+      fromId: socket.id,
+      fromUsername: sender.username,
+      type: reqType,
+      roomId: reqType === 'room-invite' ? (roomId || currentRoom) : null
+    });
+
+    socket.emit('request-feedback', {
+      ok: true,
+      message: `${target.username} kullanıcısına ${reqType === 'room-invite' ? 'oda daveti' : 'arkadaşlık isteği'} gönderildi.`
+    });
+  });
+
+  socket.on('respond-request', ({ to, accepted, type, roomId }) => {
+    const responder = onlineUsers.get(socket.id);
+    if (!responder) return;
+    io.to(to).emit('request-response', {
+      fromId: socket.id,
+      fromUsername: responder.username,
+      accepted: Boolean(accepted),
+      type,
+      roomId
+    });
+  });
+
+  socket.on('create-room', ({ roomId }) => {
+    const cleanRoom = String(roomId || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9çğıöşü\-_ ]/gi, '')
+      .replace(/\s+/g, '-')
+      .slice(0, 32);
+
+    if (!cleanRoom) return;
+    if (!rooms.has(cleanRoom)) {
+      rooms.set(cleanRoom, new Map());
+    }
+    broadcastRooms();
+    socket.emit('room-created', { roomId: cleanRoom });
+  });
+
+  socket.on('join-room', ({ roomId, username, status, activity, muted, deafened }) => {
+    const cleanRoom = String(roomId || 'genel').trim().toLowerCase();
+    const cleanName = String(username || 'Oyuncu').trim().slice(0, 24) || 'Oyuncu';
+    const cleanStatus = ['online', 'idle', 'dnd'].includes(status) ? status : 'online';
+    const cleanActivity = String(activity || '').trim().slice(0, 40);
+
+    if (currentRoom) {
+      leaveCurrentRoom(false);
+    }
+
+    currentRoom = cleanRoom;
+    socket.join(cleanRoom);
+
+    const userRec = onlineUsers.get(socket.id);
+    if (userRec) {
+      userRec.username = cleanName;
+      userRec.status = cleanStatus;
+      userRec.activity = cleanActivity;
+      userRec.roomId = cleanRoom;
+    }
+
+    if (!rooms.has(cleanRoom)) {
+      rooms.set(cleanRoom, new Map());
+    }
+
+    const roomUsers = rooms.get(cleanRoom);
+    const existingUsers = Array.from(roomUsers.values());
+
+    const userInfo = {
+      id: socket.id,
+      username: cleanName,
+      status: cleanStatus,
+      activity: cleanActivity,
+      muted: Boolean(muted),
+      deafened: Boolean(deafened),
+      sharingScreen: false,
+      cameraOn: false
+    };
+    roomUsers.set(socket.id, userInfo);
+
+    socket.emit('room-users', {
+      roomId: cleanRoom,
+      users: existingUsers
+    });
+
+    socket.to(cleanRoom).emit('user-joined', userInfo);
+    broadcastRooms();
+  });
+
+  // WebRTC signaling (supports audio + screen/camera renegotiation)
+  socket.on('offer', ({ to, offer }) => {
+    io.to(to).emit('offer', { from: socket.id, offer });
+  });
+
+  socket.on('answer', ({ to, answer }) => {
+    io.to(to).emit('answer', { from: socket.id, answer });
+  });
+
+  socket.on('ice-candidate', ({ to, candidate }) => {
+    io.to(to).emit('ice-candidate', { from: socket.id, candidate });
+  });
+
+  // Voice & media state updates
+  socket.on('voice-state', ({ muted, deafened, sharingScreen, cameraOn }) => {
+    if (!currentRoom || !rooms.has(currentRoom)) return;
+    const roomUsers = rooms.get(currentRoom);
+    const user = roomUsers.get(socket.id);
+    if (!user) return;
+    if (typeof muted === 'boolean') user.muted = muted;
+    if (typeof deafened === 'boolean') user.deafened = deafened;
+    if (typeof sharingScreen === 'boolean') user.sharingScreen = sharingScreen;
+    if (typeof cameraOn === 'boolean') user.cameraOn = cameraOn;
+
+    socket.to(currentRoom).emit('user-voice-state', {
+      id: socket.id,
+      muted: user.muted,
+      deafened: user.deafened,
+      sharingScreen: user.sharingScreen,
+      cameraOn: user.cameraOn
+    });
+    broadcastRooms();
+  });
+
+  // Typing indicator
+  socket.on('typing', ({ isTyping }) => {
+    if (!currentRoom || !rooms.has(currentRoom)) return;
+    const user = rooms.get(currentRoom).get(socket.id);
+    if (!user) return;
+    socket.to(currentRoom).emit('user-typing', {
+      id: socket.id,
+      username: user.username,
+      isTyping: Boolean(isTyping)
+    });
+  });
+
+  // Rich text & image chat inside room
+  socket.on('chat-message', ({ text, imageData }) => {
+    if (!currentRoom || !rooms.has(currentRoom)) return;
+    const user = rooms.get(currentRoom).get(socket.id);
+    if (!user) return;
+    const cleanText = String(text || '').trim().slice(0, 1000);
+    const cleanImage =
+      typeof imageData === 'string' && imageData.startsWith('data:image/') && imageData.length < 3 * 1024 * 1024
+        ? imageData
+        : null;
+
+    if (!cleanText && !cleanImage) return;
+
+    io.to(currentRoom).emit('chat-message', {
+      id: socket.id,
+      username: user.username,
+      text: cleanText,
+      imageData: cleanImage,
+      timestamp: Date.now()
+    });
+  });
+
+  function leaveCurrentRoom(shouldBroadcast = true) {
+    if (!currentRoom || !rooms.has(currentRoom)) return;
+    const roomUsers = rooms.get(currentRoom);
+    roomUsers.delete(socket.id);
+    socket.to(currentRoom).emit('user-left', { id: socket.id });
+    socket.leave(currentRoom);
+    if (roomUsers.size === 0 && !DEFAULT_ROOMS.has(currentRoom)) {
+      rooms.delete(currentRoom);
+    }
+    const userRec = onlineUsers.get(socket.id);
+    if (userRec) userRec.roomId = null;
+    currentRoom = null;
+    if (shouldBroadcast) broadcastRooms();
+  }
+
+  socket.on('leave-room', () => leaveCurrentRoom(true));
+  socket.on('disconnect', () => {
+    leaveCurrentRoom(true);
+    onlineUsers.delete(socket.id);
+  });
+});
+
+server.listen(PORT, () => {
+  console.log(`Sesli sohbet sinyalleşme sunucusu http://localhost:${PORT} üzerinde çalışıyor`);
+});

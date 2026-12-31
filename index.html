@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="SquadVoice" />
+  <title>SquadVoice — Oyun Sesli Sohbet</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="manifest" href="/manifest.json" />
+  <meta name="theme-color" content="#5865f2" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Auth Overlay (Login / Register) -->
+  <div id="authOverlay" class="auth-overlay">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-dot"></div>
+        <span>SquadVoice</span>
+      </div>
+      <p class="auth-subtitle">Hesabına giriş yap — çıkış yapmadığın sürece oturumun açık kalır.</p>
+
+      <div class="auth-tabs">
+        <button id="authTabLogin" class="auth-tab active" type="button">Giriş Yap</button>
+        <button id="authTabRegister" class="auth-tab" type="button">Kayıt Ol</button>
+      </div>
+
+      <form id="authForm" class="auth-form">
+        <div class="field">
+          <label for="authServerUrl">Sunucu Adresi</label>
+          <input id="authServerUrl" type="text" value="http://localhost:3000" placeholder="http://localhost:3000" />
+        </div>
+        <div class="field">
+          <label for="authUsername">Kullanıcı Adı</label>
+          <input id="authUsername" type="text" maxlength="24" placeholder="Örn: ismail" required autocomplete="username" />
+        </div>
+        <div class="field">
+          <label for="authPassword">Şifre</label>
+          <input id="authPassword" type="password" placeholder="En az 4 karakter" required autocomplete="current-password" />
+        </div>
+        <div id="authError" class="auth-error hidden"></div>
+        <button id="authSubmitBtn" type="submit" class="btn-primary auth-submit">Giriş Yap</button>
+        <button id="authInstallBtn" type="button" class="btn-action auth-submit" style="justify-content:center;">📥 Masaüstüne İndir</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="app">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-dot"></div>
+        <span>SquadVoice</span>
+      </div>
+
+      <div class="connect-box">
+        <label for="serverUrl">Sunucu Adresi</label>
+        <div class="inline-row">
+          <input id="serverUrl" type="text" value="http://localhost:3000" placeholder="http://localhost:3000" />
+          <button id="reconnectBtn" class="btn-mini" title="Sunucuya Bağlan">↻</button>
+        </div>
+
+        <label for="usernameInput">Hesap</label>
+        <div class="inline-row">
+          <input id="usernameInput" type="text" value="Oyuncu" maxlength="24" readonly />
+          <select id="statusSelect" class="status-select" title="Durum">
+            <option value="online">🟢</option>
+            <option value="idle">🟡</option>
+            <option value="dnd">🔴</option>
+          </select>
+        </div>
+
+        <input id="activityInput" type="text" maxlength="40" placeholder="🎮 Ne oynuyorsun? (Örn: Valorant)" />
+      </div>
+
+      <!-- Discord-style Voice Rooms Tree -->
+      <div class="rooms-section">
+        <div class="rooms-header">
+          <span>SESLİ ODALAR</span>
+          <button id="toggleCreateRoomBtn" class="btn-create-room" title="Yeni Oda Oluştur">+ Oda Oluştur</button>
+        </div>
+
+        <form id="createRoomForm" class="create-room-form hidden">
+          <input id="newRoomInput" type="text" maxlength="32" placeholder="Örn: valorant-ekibi" autocomplete="off" />
+          <button type="submit" class="btn-primary btn-sm">Oluştur</button>
+        </form>
+
+        <div id="roomList" class="room-list"></div>
+      </div>
+
+      <!-- Active Voice Connection Bar (Discord-style) -->
+      <div id="voiceConnBar" class="voice-conn-bar hidden">
+        <div class="voice-conn-top">
+          <div>
+            <div class="voice-conn-title">🟢 Ses Bağlandı</div>
+            <div class="voice-conn-sub">
+              <span id="connRoomName">#genel</span> • <span id="connPing">-- ms</span> • <span id="connTimer">00:00</span>
+            </div>
+          </div>
+          <button id="leaveBtn" class="icon-btn danger-btn" title="Sesli Odadan Ayrıl">📞</button>
+        </div>
+        <div class="voice-conn-media">
+          <button id="screenShareBtn" class="btn-media" title="Ekran Paylaş">🖥️ Ekran Paylaş</button>
+          <button id="cameraBtn" class="btn-media" title="Kamera Aç/Kapat">📹 Kamera</button>
+        </div>
+      </div>
+
+      <div class="status-pill" id="connectionStatus">
+        <span class="dot offline"></span>
+        <span id="statusText">Bağlanıyor...</span>
+      </div>
+
+      <!-- Bottom User Voice Controls with Live Voice Ring -->
+      <div class="voice-controls">
+        <div class="me-info">
+          <div class="avatar-ring-wrap small" id="meAvatarWrap" style="--voice-level: 0;">
+            <div class="avatar small" id="meAvatar">O</div>
+            <span id="meStatusDot" class="presence-dot online"></span>
+            <div class="voice-level-bar"><span id="meLevelFill"></span></div>
+          </div>
+          <div class="me-meta">
+            <div class="me-name" id="meName">Oyuncu</div>
+            <div class="me-sub" id="meSub">Hazır</div>
+          </div>
+        </div>
+        <div class="control-buttons">
+          <button id="muteBtn" class="icon-btn" title="Mikrofonu Kapat/Aç (Ctrl+M)">🎙️</button>
+          <button id="deafenBtn" class="icon-btn" title="Kulaklığı Kapat/Aç (Ctrl+D)">🎧</button>
+          <button id="audioSettingsBtn" class="icon-btn" title="Ses & Bas-Konuş Ayarları">⚙️</button>
+          <button id="logoutBtn" class="icon-btn" title="Çıkış Yap">🚪</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <main class="main">
+      <header class="topbar">
+        <div class="room-title">
+          <span class="hash">🔊</span>
+          <span id="currentRoomLabel">Oda seçilmedi</span>
+          <span class="participant-count" id="participantCount">0 kişi</span>
+          <span id="pttPill" class="ptt-pill hidden">Bas-Konuş: <strong id="pttKeyBadge">V</strong></span>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="installAppBtn" class="btn-primary btn-sm" title="Masaüstüne Uygulama Olarak İndir/Kur">📥 Masaüstüne İndir</button>
+          <button id="inviteBtn" class="btn-action" title="Oda Davet Linkini Kopyala">🔗 Davet Et</button>
+          <button id="usersModalBtn" class="btn-action" title="Kullanıcı Ara ve İstek Gönder">
+            👥 Kullanıcı Ara
+            <span id="requestsBadge" class="badge hidden">0</span>
+          </button>
+          <button id="openAudioTestTopBtn" class="btn-action" title="Ses & Bas-Konuş Ayarları">🎧 Ses Ayarları</button>
+        </div>
+      </header>
+
+      <!-- Incoming Request Toast Container -->
+      <div id="toastContainer" class="toast-container"></div>
+
+      <!-- Video / Screen Share Stage -->
+      <section id="videoStage" class="video-stage hidden"></section>
+
+      <!-- Voice Participants Grid -->
+      <section class="voice-grid" id="voiceGrid">
+        <div class="empty-state" id="emptyState">
+          <h2>Sesli Sohbete Katıl</h2>
+          <p>Sol taraftaki bir odaya tıkla veya <strong>+ Oda Oluştur</strong> ile kendi odanı aç.</p>
+          <p class="empty-shortcuts">Kısayollar: <code>Ctrl+M</code> Mikrofon • <code>Ctrl+D</code> Kulaklık</p>
+        </div>
+      </section>
+
+      <!-- Draggable Chat Resizer -->
+      <div id="chatResizer" class="chat-resizer" title="Sohbet alanını genişletmek/daraltmak için yukarı aşağı sürükle">
+        <span class="resizer-grip"></span>
+      </div>
+
+      <!-- Rich Chat Panel -->
+      <section class="chat-panel" id="chatPanel">
+        <div class="chat-messages" id="chatMessages"></div>
+        <div id="typingIndicator" class="typing-indicator"></div>
+        <form class="chat-form" id="chatForm">
+          <input id="imageFileInput" type="file" accept="image/*" class="hidden" />
+          <button type="button" id="attachImgBtn" class="btn-chat-tool" title="Görsel / Ekran Görüntüsü Gönder" disabled>📎</button>
+          <div class="emoji-wrap">
+            <button type="button" id="emojiBtn" class="btn-chat-tool" title="Emoji Ekle" disabled>😀</button>
+            <div id="emojiPicker" class="emoji-picker hidden">
+              <button type="button">😀</button><button type="button">😂</button><button type="button">🔥</button>
+              <button type="button">🎮</button><button type="button">👍</button><button type="button">❤️</button>
+              <button type="button">😎</button><button type="button">🏆</button><button type="button">💀</button>
+              <button type="button">🎯</button><button type="button">GG</button><button type="button">👏</button>
+            </div>
+          </div>
+          <input id="chatInput" type="text" placeholder="Odaya mesaj yaz..." autocomplete="off" disabled />
+          <button type="submit" class="btn-send" id="sendBtn" disabled>Gönder</button>
+        </form>
+      </section>
+    </main>
+
+    <!-- Mobile Bottom Navigation Bar (Discord Mobile Style) -->
+    <nav id="mobileNav" class="mobile-nav">
+      <button type="button" class="mobile-nav-btn active" data-mobile-tab="rooms">
+        <span class="mnav-ico">🔊</span>
+        <span>Odalar</span>
+      </button>
+      <button type="button" class="mobile-nav-btn" data-mobile-tab="voice">
+        <span class="mnav-ico">🎙️</span>
+        <span>Sesli Oda</span>
+      </button>
+      <button type="button" class="mobile-nav-btn" data-mobile-tab="chat">
+        <span class="mnav-ico">💬</span>
+        <span>Sohbet</span>
+        <span id="mobileChatBadge" class="mnav-badge hidden">0</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Audio, PTT & Preferences Modal -->
+  <div id="audioModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>⚙️ Ses, Mikrofon Testi & Bas-Konuş</h3>
+        <button class="modal-close" data-close="audioModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label for="micSelect">Giriş Cihazı (Mikrofon)</label>
+          <select id="micSelect"></select>
+        </div>
+
+        <div class="field">
+          <label for="speakerSelect">Çıkış Cihazı (Hoparlör / Kulaklık)</label>
+          <select id="speakerSelect"></select>
+        </div>
+
+        <div class="test-box">
+          <div class="test-row">
+            <span>Mikrofon Seviyesi</span>
+            <span id="micTestPercent" class="muted">0%</span>
+          </div>
+          <div class="meter-track">
+            <div id="micTestBar" class="meter-fill"></div>
+          </div>
+          <div class="test-buttons">
+            <button id="toggleMicTestBtn" class="btn-primary">🎙️ Mikrofonu Test Et (Kendini Dinle)</button>
+            <button id="speakerTestBtn" class="btn-action">🔊 Hoparlör Test Sesi Çal</button>
+          </div>
+        </div>
+
+        <div class="test-box">
+          <div class="test-row">
+            <strong>Giriş Modu</strong>
+          </div>
+          <div class="mode-row">
+            <label class="radio-label">
+              <input type="radio" name="inputMode" value="vad" checked />
+              Ses Algılama (Otomatik)
+            </label>
+            <label class="radio-label">
+              <input type="radio" name="inputMode" value="ptt" />
+              Bas-Konuş (Push-to-Talk)
+            </label>
+          </div>
+
+          <div id="pttConfigRow" class="ptt-config-row hidden">
+            <span>Bas-Konuş Tuşu:</span>
+            <button id="recordPttKeyBtn" class="btn-action">Tuş: V (Değiştir)</button>
+          </div>
+
+          <div class="toggle-row">
+            <label class="radio-label">
+              <input type="checkbox" id="sfxToggle" checked />
+              Bildirim & Oda Ses Efektleri (Katıl/Ayrıl/Mesaj)
+            </label>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Users Search & Requests Modal -->
+  <div id="usersModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>👥 Kullanıcı Ara & İstekler</h3>
+        <button class="modal-close" data-close="usersModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="search-row">
+          <input id="userSearchInput" type="text" placeholder="Kullanıcı adı ara..." autocomplete="off" />
+          <button id="userSearchBtn" class="btn-primary btn-sm">Ara</button>
+        </div>
+
+        <div class="section-subtitle">Çevrimiçi Kullanıcılar</div>
+        <div id="searchResultsList" class="list-box">
+          <div class="list-empty">Arama yapmak için yaz veya Ara'ya tıkla.</div>
+        </div>
+
+        <div class="section-subtitle">Gelen İstekler</div>
+        <div id="incomingRequestsList" class="list-box">
+          <div class="list-empty">Bekleyen istek yok.</div>
+        </div>
+
+        <div class="section-subtitle">Arkadaşlarım</div>
+        <div id="friendsList" class="list-box">
+          <div class="list-empty">Henüz ekli arkadaş yok.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="node_modules/socket.io-client/dist/socket.io.min.js"></script>
+  <script src="renderer.js"></script>
+</body>
+</html>
