@@ -124,11 +124,21 @@ async function handleInstallOrDownload() {
   const isAndroid = /Android/i.test(ua);
 
   if (isIOS) {
-    showToast('iPhone kurulumu: Safari alt menüdeki Paylaş (⬆️) → "Ana Ekrana Ekle"ye dokun!');
+    alert(
+      'iPhone Kurulumu (2 Adım):\n\n' +
+      '1. Safari alt çubuğundaki Paylaş (⬆️) simgesine dokun.\n' +
+      '2. Aşağı kaydırıp "Ana Ekrana Ekle" (Add to Home Screen) seçeneğine dokun.\n\n' +
+      'Artık SquadVoice telefonunda uygulama olarak görünecek!'
+    );
     return;
   }
   if (isAndroid) {
-    showToast('Android kurulumu: Tarayıcı menüsü (⋮) → "Uygulamayı yükle / Ana ekrana ekle"ye dokun!');
+    alert(
+      'Android Kurulumu (2 Adım):\n\n' +
+      '1. Chrome sağ üstteki üç nokta (⋮) menüsüne dokun.\n' +
+      '2. "Uygulamayı yükle" veya "Ana ekrana ekle" seçeneğine dokun.\n\n' +
+      'Artık SquadVoice telefonunda uygulama ikonuyla açılacak!'
+    );
     return;
   }
 
