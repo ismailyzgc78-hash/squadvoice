@@ -199,9 +199,39 @@ const analysers = new Map();
 const ICE_SERVERS = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' }
-  ]
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.relay.metered.ca:80' },
+    {
+      urls: 'turn:global.relay.metered.ca:80',
+      username: 'e8dd65b92f6dde431f6a6f59',
+      credential: 'p9b2y9V0e8G6R4mN'
+    },
+    {
+      urls: 'turn:global.relay.metered.ca:443?transport=tcp',
+      username: 'e8dd65b92f6dde431f6a6f59',
+      credential: 'p9b2y9V0e8G6R4mN'
+    }
+  ],
+  iceCandidatePoolSize: 4
 };
+
+// Hidden container for DOM-attached remote <audio> elements (required for iOS/Android autoplay)
+let remoteAudioContainer = document.getElementById('remoteAudioContainer');
+if (!remoteAudioContainer) {
+  remoteAudioContainer = document.createElement('div');
+  remoteAudioContainer.id = 'remoteAudioContainer';
+  remoteAudioContainer.style.display = 'none';
+  document.body.appendChild(remoteAudioContainer);
+}
+
+function unlockAllRemoteAudio() {
+  for (const peer of peers.values()) {
+    if (peer.audioEl && peer.audioEl.paused) {
+      peer.audioEl.play().catch(() => {});
+    }
+  }
+}
 
 // --- Web Audio Discord-like SFX ---
 function getAudioContext() {
@@ -472,6 +502,7 @@ function renderParticipants() {
         sharingScreen: peer.sharingScreen,
         cameraOn: peer.cameraOn,
         activity: peer.activity,
+        connState: peer.connState,
         showVolume: true,
         volume: peer.volume
       })
@@ -511,6 +542,9 @@ function createUserCard(id, name, opts) {
   const badges = document.createElement('div');
   badges.className = 'user-badges';
   const badgeList = [];
+  if (opts.connState && opts.connState !== 'connected') {
+    badgeList.push(opts.connState === 'failed' ? '⚠️ Bağlantı hatası' : '⏳ Bağlanıyor...');
+  }
   if (opts.sharingScreen) badgeList.push('🖥️ Ekran');
   if (opts.cameraOn) badgeList.push('📹 Kamera');
   if (opts.muted) badgeList.push('🔇');
@@ -622,7 +656,10 @@ requestAnimationFrame(pollSpeaking);
 function cleanupPeers() {
   for (const peer of peers.values()) {
     peer.pc.close();
-    if (peer.audioEl) peer.audioEl.srcObject = null;
+    if (peer.audioEl) {
+      peer.audioEl.srcObject = null;
+      peer.audioEl.remove();
+    }
   }
   peers.clear();
   for (const key of Array.from(analysers.keys())) {
@@ -673,7 +710,7 @@ async function createPeerConnection(targetId, userInfo, isInitiator) {
   pc.ontrack = async (event) => {
     const peer = peers.get(targetId);
     if (!peer) return;
-    const [remoteStream] = event.streams;
+    const remoteStream = (event.streams && event.streams[0]) || new MediaStream([event.track]);
 
     if (event.track.kind === 'video') {
       peer.videoStream = remoteStream;
@@ -685,15 +722,35 @@ async function createPeerConnection(targetId, userInfo, isInitiator) {
       return;
     }
 
-    if (event.track.kind === 'audio' && !peer.audioEl) {
-      const audio = new Audio();
-      audio.autoplay = true;
-      audio.srcObject = remoteStream;
-      audio.volume = isDeafened ? 0 : peer.volume;
-      await applySinkId(audio);
-      peer.audioEl = audio;
+    if (event.track.kind === 'audio') {
+      if (!peer.audioEl) {
+        const audio = document.createElement('audio');
+        audio.autoplay = true;
+        audio.playsInline = true;
+        audio.setAttribute('playsinline', '');
+        remoteAudioContainer.appendChild(audio);
+        peer.audioEl = audio;
+      }
+      peer.audioEl.srcObject = remoteStream;
+      peer.audioEl.volume = isDeafened ? 0 : peer.volume;
+      await applySinkId(peer.audioEl);
+      peer.audioEl.play().catch(() => {
+        showToast('Tarayıcı sesi engelledi — açmak için dokun:', [
+          { label: '🔊 Sesi Aç', cls: 'accept', onClick: unlockAllRemoteAudio }
+        ]);
+      });
       setupSpeakingDetector(targetId, remoteStream);
     }
+  };
+
+  pc.oniceconnectionstatechange = () => {
+    const peer = peers.get(targetId);
+    if (!peer) return;
+    const st = pc.iceConnectionState;
+    if (st === 'connected' || st === 'completed') peer.connState = 'connected';
+    else if (st === 'failed' || st === 'disconnected') peer.connState = 'failed';
+    else peer.connState = 'connecting';
+    renderParticipants();
   };
 
   peers.set(targetId, {
@@ -705,6 +762,8 @@ async function createPeerConnection(targetId, userInfo, isInitiator) {
     deafened: Boolean(userInfo.deafened),
     sharingScreen: Boolean(userInfo.sharingScreen),
     cameraOn: Boolean(userInfo.cameraOn),
+    connState: 'connecting',
+    pendingCandidates: [],
     audioEl: null,
     videoStream: null,
     volume: 1
@@ -1225,29 +1284,58 @@ function connectSocket() {
     }
   });
 
+  async function flushPendingCandidates(peer) {
+    if (!peer || !peer.pendingCandidates || !peer.pendingCandidates.length) return;
+    const list = peer.pendingCandidates.splice(0);
+    for (const c of list) {
+      try {
+        await peer.pc.addIceCandidate(new RTCIceCandidate(c));
+      } catch {
+        // Ignore stale candidate
+      }
+    }
+  }
+
   socket.on('offer', async ({ from, offer }) => {
     let peer = peers.get(from);
     if (!peer) {
       await createPeerConnection(from, { username: 'Oyuncu' }, false);
       peer = peers.get(from);
     }
-    await peer.pc.setRemoteDescription(new RTCSessionDescription(offer));
-    const answer = await peer.pc.createAnswer();
-    await peer.pc.setLocalDescription(answer);
-    socket.emit('answer', { to: from, answer });
+    try {
+      await peer.pc.setRemoteDescription(new RTCSessionDescription(offer));
+      await flushPendingCandidates(peer);
+      const answer = await peer.pc.createAnswer();
+      await peer.pc.setLocalDescription(answer);
+      socket.emit('answer', { to: from, answer });
+    } catch {
+      // Ignore signaling race
+    }
   });
 
   socket.on('answer', async ({ from, answer }) => {
     const peer = peers.get(from);
     if (peer) {
-      await peer.pc.setRemoteDescription(new RTCSessionDescription(answer));
+      try {
+        await peer.pc.setRemoteDescription(new RTCSessionDescription(answer));
+        await flushPendingCandidates(peer);
+      } catch {
+        // Ignore signaling race
+      }
     }
   });
 
   socket.on('ice-candidate', async ({ from, candidate }) => {
     const peer = peers.get(from);
-    if (peer && candidate) {
+    if (!peer || !candidate) return;
+    if (!peer.pc.remoteDescription || !peer.pc.remoteDescription.type) {
+      peer.pendingCandidates.push(candidate);
+      return;
+    }
+    try {
       await peer.pc.addIceCandidate(new RTCIceCandidate(candidate));
+    } catch {
+      // Ignore stale candidate
     }
   });
 
