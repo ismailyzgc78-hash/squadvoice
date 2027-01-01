@@ -18,7 +18,12 @@ const io = new Server(server, {
 // Block direct HTTP access to auth data files
 app.use((req, res, next) => {
   const lower = req.path.toLowerCase();
-  if (lower.endsWith('users.json') || lower.endsWith('sessions.json')) {
+  if (
+    lower.endsWith('users.json') ||
+    lower.endsWith('sessions.json') ||
+    lower.endsWith('friends.json') ||
+    lower.endsWith('friend_requests.json')
+  ) {
     return res.status(403).json({ error: 'Forbidden' });
   }
   next();
@@ -27,9 +32,11 @@ app.use((req, res, next) => {
 app.use(express.json());
 app.use(express.static(__dirname));
 
-// --- Persistent User Accounts & Sessions (PostgreSQL on Render, JSON fallback locally) ---
+// --- Persistent User Accounts, Sessions & Friends (PostgreSQL on Render, JSON fallback locally) ---
 const USERS_FILE = path.join(__dirname, 'users.json');
 const SESSIONS_FILE = path.join(__dirname, 'sessions.json');
+const FRIENDS_FILE = path.join(__dirname, 'friends.json');
+const FRIEND_REQS_FILE = path.join(__dirname, 'friend_requests.json');
 
 let pool = null;
 if (process.env.DATABASE_URL) {
@@ -61,7 +68,26 @@ async function initDatabase() {
       created_at BIGINT NOT NULL
     );
   `);
-  console.log('PostgreSQL users & sessions tablolari hazir.');
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS friends (
+      user_key TEXT NOT NULL,
+      friend_key TEXT NOT NULL,
+      friend_username TEXT NOT NULL,
+      created_at BIGINT NOT NULL,
+      PRIMARY KEY (user_key, friend_key)
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS friend_requests (
+      id TEXT PRIMARY KEY,
+      from_key TEXT NOT NULL,
+      from_username TEXT NOT NULL,
+      to_key TEXT NOT NULL,
+      to_username TEXT NOT NULL,
+      created_at BIGINT NOT NULL
+    );
+  `);
+  console.log('PostgreSQL users, sessions & friends tablolari hazir.');
 }
 
 function loadJson(filePath, fallback) {
@@ -82,6 +108,8 @@ function saveJson(filePath, data) {
 // Local JSON fallback stores
 const usersDb = pool ? {} : loadJson(USERS_FILE, {});
 const sessionsDb = pool ? {} : loadJson(SESSIONS_FILE, {});
+const friendsDb = pool ? {} : loadJson(FRIENDS_FILE, {}); // { [userKey]: [{ friendKey, friendUsername }] }
+const friendReqsDb = pool ? [] : loadJson(FRIEND_REQS_FILE, []); // [{ id, fromKey, fromUsername, toKey, toUsername }]
 
 function hashPassword(password, salt) {
   return crypto.scryptSync(password, salt, 64).toString('hex');
@@ -238,6 +266,297 @@ app.post('/api/auth/logout', async (req, res) => {
   }
 });
 
+// --- Persistent Friends & Friend Requests Helpers + REST API ---
+async function requireAuth(req, res) {
+  const token = getTokenFromReq(req);
+  const sess = await findSession(token);
+  if (!sess) {
+    res.status(401).json({ error: 'Oturum geçersiz.' });
+    return null;
+  }
+  return { username: sess.username, userKey: normalizeUserKey(sess.username) };
+}
+
+function getOnlineUserByKey(userKey) {
+  for (const u of onlineUsers.values()) {
+    if (normalizeUserKey(u.username) === userKey) return u;
+  }
+  return null;
+}
+
+async function listFriendsForUser(userKey) {
+  let rows = [];
+  if (pool) {
+    const res = await pool.query(
+      'SELECT friend_key, friend_username FROM friends WHERE user_key = $1 ORDER BY friend_username ASC',
+      [userKey]
+    );
+    rows = res.rows.map((r) => ({ friendKey: r.friend_key, friendUsername: r.friend_username }));
+  } else {
+    rows = friendsDb[userKey] || [];
+  }
+
+  return rows.map((f) => {
+    const live = getOnlineUserByKey(f.friendKey);
+    return {
+      username: f.friendUsername,
+      online: Boolean(live),
+      socketId: live ? live.id : null,
+      status: live ? live.status : 'offline',
+      activity: live ? live.activity : '',
+      roomId: live ? live.roomId : null
+    };
+  });
+}
+
+async function listIncomingFriendRequests(userKey) {
+  if (pool) {
+    const res = await pool.query(
+      'SELECT id, from_key, from_username, created_at FROM friend_requests WHERE to_key = $1 ORDER BY created_at DESC',
+      [userKey]
+    );
+    return res.rows.map((r) => ({
+      requestId: r.id,
+      fromUsername: r.from_username,
+      type: 'friend'
+    }));
+  }
+  return friendReqsDb
+    .filter((r) => r.toKey === userKey)
+    .map((r) => ({ requestId: r.id, fromUsername: r.fromUsername, type: 'friend' }));
+}
+
+async function addBidirectionalFriend(keyA, nameA, keyB, nameB) {
+  const now = Date.now();
+  if (pool) {
+    await pool.query(
+      'INSERT INTO friends (user_key, friend_key, friend_username, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
+      [keyA, keyB, nameB, now]
+    );
+    await pool.query(
+      'INSERT INTO friends (user_key, friend_key, friend_username, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
+      [keyB, keyA, nameA, now]
+    );
+    return;
+  }
+  friendsDb[keyA] = friendsDb[keyA] || [];
+  if (!friendsDb[keyA].some((f) => f.friendKey === keyB)) {
+    friendsDb[keyA].push({ friendKey: keyB, friendUsername: nameB });
+  }
+  friendsDb[keyB] = friendsDb[keyB] || [];
+  if (!friendsDb[keyB].some((f) => f.friendKey === keyA)) {
+    friendsDb[keyB].push({ friendKey: keyA, friendUsername: nameA });
+  }
+  saveJson(FRIENDS_FILE, friendsDb);
+}
+
+async function removeBidirectionalFriend(keyA, keyB) {
+  if (pool) {
+    await pool.query(
+      'DELETE FROM friends WHERE (user_key = $1 AND friend_key = $2) OR (user_key = $2 AND friend_key = $1)',
+      [keyA, keyB]
+    );
+    return;
+  }
+  if (friendsDb[keyA]) friendsDb[keyA] = friendsDb[keyA].filter((f) => f.friendKey !== keyB);
+  if (friendsDb[keyB]) friendsDb[keyB] = friendsDb[keyB].filter((f) => f.friendKey !== keyA);
+  saveJson(FRIENDS_FILE, friendsDb);
+}
+
+app.get('/api/friends', async (req, res) => {
+  try {
+    const auth = await requireAuth(req, res);
+    if (!auth) return;
+    const friends = await listFriendsForUser(auth.userKey);
+    const incomingRequests = await listIncomingFriendRequests(auth.userKey);
+    res.json({ friends, incomingRequests });
+  } catch (err) {
+    console.error('Get friends error:', err);
+    res.status(500).json({ error: 'Arkadaş listesi alınamadı.' });
+  }
+});
+
+app.get('/api/users/search', async (req, res) => {
+  try {
+    const auth = await requireAuth(req, res);
+    if (!auth) return;
+    const q = normalizeUserKey(req.query.q || '');
+    let allUsers = [];
+    if (pool) {
+      const r = q
+        ? await pool.query('SELECT user_key, username FROM users WHERE user_key LIKE $1 ORDER BY username ASC LIMIT 30', [`%${q}%`])
+        : await pool.query('SELECT user_key, username FROM users ORDER BY username ASC LIMIT 30');
+      allUsers = r.rows.map((x) => ({ userKey: x.user_key, username: x.username }));
+    } else {
+      allUsers = Object.entries(usersDb)
+        .filter(([k]) => !q || k.includes(q))
+        .map(([k, v]) => ({ userKey: k, username: v.username }))
+        .slice(0, 30);
+    }
+
+    const myFriends = await listFriendsForUser(auth.userKey);
+    const friendKeys = new Set(myFriends.map((f) => normalizeUserKey(f.username)));
+
+    const results = allUsers
+      .filter((u) => u.userKey !== auth.userKey)
+      .map((u) => {
+        const live = getOnlineUserByKey(u.userKey);
+        return {
+          username: u.username,
+          online: Boolean(live),
+          socketId: live ? live.id : null,
+          status: live ? live.status : 'offline',
+          roomId: live ? live.roomId : null,
+          isFriend: friendKeys.has(u.userKey)
+        };
+      });
+
+    res.json({ results });
+  } catch (err) {
+    console.error('Search users error:', err);
+    res.status(500).json({ error: 'Arama yapılamadı.' });
+  }
+});
+
+app.post('/api/friends/request', async (req, res) => {
+  try {
+    const auth = await requireAuth(req, res);
+    if (!auth) return;
+    const targetKey = normalizeUserKey(req.body?.targetUsername || '');
+    if (!targetKey || targetKey === auth.userKey) {
+      return res.status(400).json({ error: 'Geçersiz kullanıcı adı.' });
+    }
+    const targetUser = await findUserByKey(targetKey);
+    if (!targetUser) {
+      return res.status(404).json({ error: 'Kullanıcı bulunamadı.' });
+    }
+
+    const myFriends = await listFriendsForUser(auth.userKey);
+    if (myFriends.some((f) => normalizeUserKey(f.username) === targetKey)) {
+      return res.status(409).json({ error: 'Zaten arkadaşsınız.' });
+    }
+
+    const reqId = crypto.randomBytes(12).toString('hex');
+    const now = Date.now();
+    if (pool) {
+      const existing = await pool.query(
+        'SELECT id FROM friend_requests WHERE from_key = $1 AND to_key = $2',
+        [auth.userKey, targetKey]
+      );
+      if (existing.rows.length) {
+        return res.status(409).json({ error: 'Zaten bekleyen bir isteğin var.' });
+      }
+      await pool.query(
+        'INSERT INTO friend_requests (id, from_key, from_username, to_key, to_username, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+        [reqId, auth.userKey, auth.username, targetKey, targetUser.username, now]
+      );
+    } else {
+      if (friendReqsDb.some((r) => r.fromKey === auth.userKey && r.toKey === targetKey)) {
+        return res.status(409).json({ error: 'Zaten bekleyen bir isteğin var.' });
+      }
+      friendReqsDb.push({
+        id: reqId,
+        fromKey: auth.userKey,
+        fromUsername: auth.username,
+        toKey: targetKey,
+        toUsername: targetUser.username,
+        createdAt: now
+      });
+      saveJson(FRIEND_REQS_FILE, friendReqsDb);
+    }
+
+    // Notify target in real time if currently online
+    const liveTarget = getOnlineUserByKey(targetKey);
+    if (liveTarget) {
+      io.to(liveTarget.id).emit('incoming-request', {
+        requestId: reqId,
+        fromUsername: auth.username,
+        type: 'friend'
+      });
+    }
+
+    res.json({ ok: true, message: `${targetUser.username} kullanıcısına arkadaşlık isteği gönderildi.` });
+  } catch (err) {
+    console.error('Friend request error:', err);
+    res.status(500).json({ error: 'İstek gönderilemedi.' });
+  }
+});
+
+app.post('/api/friends/respond', async (req, res) => {
+  try {
+    const auth = await requireAuth(req, res);
+    if (!auth) return;
+    const requestId = String(req.body?.requestId || '');
+    const accepted = Boolean(req.body?.accepted);
+
+    let reqRow = null;
+    if (pool) {
+      const r = await pool.query('SELECT * FROM friend_requests WHERE id = $1 AND to_key = $2', [requestId, auth.userKey]);
+      reqRow = r.rows[0]
+        ? {
+            id: r.rows[0].id,
+            fromKey: r.rows[0].from_key,
+            fromUsername: r.rows[0].from_username,
+            toKey: r.rows[0].to_key,
+            toUsername: r.rows[0].to_username
+          }
+        : null;
+      if (reqRow) {
+        await pool.query('DELETE FROM friend_requests WHERE id = $1', [requestId]);
+      }
+    } else {
+      const idx = friendReqsDb.findIndex((r) => r.id === requestId && r.toKey === auth.userKey);
+      if (idx !== -1) {
+        reqRow = friendReqsDb.splice(idx, 1)[0];
+        saveJson(FRIEND_REQS_FILE, friendReqsDb);
+      }
+    }
+
+    if (!reqRow) {
+      return res.status(404).json({ error: 'İstek bulunamadı.' });
+    }
+
+    if (accepted) {
+      await addBidirectionalFriend(auth.userKey, auth.username, reqRow.fromKey, reqRow.fromUsername);
+    }
+
+    const liveSender = getOnlineUserByKey(reqRow.fromKey);
+    if (liveSender) {
+      io.to(liveSender.id).emit('request-response', {
+        fromUsername: auth.username,
+        accepted,
+        type: 'friend'
+      });
+      io.to(liveSender.id).emit('friends-updated');
+    }
+    const liveMe = getOnlineUserByKey(auth.userKey);
+    if (liveMe) io.to(liveMe.id).emit('friends-updated');
+
+    res.json({ ok: true, accepted, friendUsername: reqRow.fromUsername });
+  } catch (err) {
+    console.error('Respond friend request error:', err);
+    res.status(500).json({ error: 'İstek yanıtlanamadı.' });
+  }
+});
+
+app.delete('/api/friends/:username', async (req, res) => {
+  try {
+    const auth = await requireAuth(req, res);
+    if (!auth) return;
+    const targetKey = normalizeUserKey(req.params.username || '');
+    if (!targetKey) return res.status(400).json({ error: 'Geçersiz kullanıcı.' });
+    await removeBidirectionalFriend(auth.userKey, targetKey);
+
+    const liveTarget = getOnlineUserByKey(targetKey);
+    if (liveTarget) io.to(liveTarget.id).emit('friends-updated');
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Remove friend error:', err);
+    res.status(500).json({ error: 'Arkadaş silinemedi.' });
+  }
+});
+
 const PORT = process.env.PORT || 3000;
 
 // rooms: Map<roomId, Map<socketId, UserVoiceState>>
@@ -271,6 +590,7 @@ function getRoomList() {
 
 function broadcastRooms() {
   io.emit('rooms-updated', getRoomList());
+  io.emit('friends-updated');
 }
 
 app.get('/health', (_req, res) => {
@@ -328,6 +648,7 @@ io.on('connection', (socket) => {
     record.status = cleanStatus;
     record.activity = cleanActivity;
     onlineUsers.set(socket.id, record);
+    io.emit('friends-updated');
 
     if (currentRoom && rooms.has(currentRoom)) {
       const roomUser = rooms.get(currentRoom).get(socket.id);
@@ -551,6 +872,7 @@ io.on('connection', (socket) => {
   socket.on('disconnect', () => {
     leaveCurrentRoom(true);
     onlineUsers.delete(socket.id);
+    io.emit('friends-updated');
   });
 });
 

@@ -70,6 +70,9 @@ const userSearchBtn = document.getElementById('userSearchBtn');
 const searchResultsList = document.getElementById('searchResultsList');
 const incomingRequestsList = document.getElementById('incomingRequestsList');
 const friendsList = document.getElementById('friendsList');
+const sidebarFriendsList = document.getElementById('sidebarFriendsList');
+const sidebarFriendsCount = document.getElementById('sidebarFriendsCount');
+const sidebarAddFriendBtn = document.getElementById('sidebarAddFriendBtn');
 
 // Auth Controls
 const authOverlay = document.getElementById('authOverlay');
@@ -187,8 +190,8 @@ let micTestAudio = null;
 let micTestAnalyser = null;
 
 // Requests, Friends, Typing
-const incomingRequests = [];
-const friends = new Map();
+const incomingRequests = []; // includes both persistent friend requests + live room invites
+let persistedFriends = []; // [{ username, online, socketId, status, activity, roomId }]
 const typingUsers = new Map(); // id -> username
 
 // peers: Map<socketId, { pc, username, status, activity, muted, deafened, sharingScreen, cameraOn, audioEl, volume, videoStream }>
@@ -1055,63 +1058,236 @@ function renderIncomingRequests() {
   updateRequestsBadge();
 }
 
+function getApiBase() {
+  return (serverUrlInput.value.trim() || window.location.origin).replace(/\/$/, '');
+}
+
+async function fetchFriendsAndRequests() {
+  if (!authToken) return;
+  try {
+    const res = await fetch(`${getApiBase()}/api/friends`, {
+      headers: { Authorization: `Bearer ${authToken}` }
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    persistedFriends = Array.isArray(data.friends) ? data.friends : [];
+
+    // Keep live room invites in incomingRequests, replace persisted friend requests cleanly
+    const liveRoomInvites = incomingRequests.filter((r) => r.type === 'room-invite');
+    incomingRequests.length = 0;
+    for (const r of data.incomingRequests || []) {
+      incomingRequests.push(r);
+    }
+    for (const r of liveRoomInvites) {
+      incomingRequests.push(r);
+    }
+
+    renderFriends();
+    renderIncomingRequests();
+  } catch {
+    // Ignore transient fetch errors
+  }
+}
+
+async function searchRegisteredUsers(query) {
+  if (!authToken) return;
+  try {
+    const res = await fetch(`${getApiBase()}/api/users/search?q=${encodeURIComponent(query || '')}`, {
+      headers: { Authorization: `Bearer ${authToken}` }
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderSearchResults(data.results || []);
+  } catch {
+    // Ignore
+  }
+}
+
+async function sendPersistentFriendRequest(targetUsername) {
+  if (!authToken) return;
+  try {
+    const res = await fetch(`${getApiBase()}/api/friends/request`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`
+      },
+      body: JSON.stringify({ targetUsername })
+    });
+    const data = await res.json();
+    showToast(res.ok ? data.message : (data.error || 'İstek gönderilemedi.'));
+  } catch {
+    showToast('İstek gönderilemedi.');
+  }
+}
+
+async function removePersistentFriend(targetUsername) {
+  if (!authToken) return;
+  try {
+    const res = await fetch(`${getApiBase()}/api/friends/${encodeURIComponent(targetUsername)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${authToken}` }
+    });
+    if (res.ok) {
+      showToast(`${targetUsername} arkadaş listenden çıkarıldı.`);
+      fetchFriendsAndRequests();
+    }
+  } catch {
+    // Ignore
+  }
+}
+
 function renderFriends() {
+  // Update sidebar friends count & always-visible list
+  if (sidebarFriendsCount) sidebarFriendsCount.textContent = String(persistedFriends.length);
+  if (sidebarFriendsList) {
+    sidebarFriendsList.innerHTML = '';
+    if (!persistedFriends.length) {
+      sidebarFriendsList.innerHTML = '<div class="list-empty">Henüz arkadaş yok.</div>';
+    } else {
+      for (const f of persistedFriends) {
+        const item = document.createElement('div');
+        item.className = 'sidebar-friend-item';
+
+        const left = document.createElement('div');
+        left.className = 'sidebar-friend-left';
+
+        const dot = document.createElement('span');
+        dot.className = `friend-dot ${f.online ? (f.status || 'online') : 'offline'}`;
+
+        const nameWrap = document.createElement('div');
+        nameWrap.className = 'friend-name-wrap';
+
+        const nm = document.createElement('span');
+        nm.className = 'friend-name';
+        nm.textContent = f.username;
+
+        const sub = document.createElement('span');
+        sub.className = 'friend-sub';
+        if (f.roomId) sub.textContent = `🔊 #${f.roomId}`;
+        else if (f.activity) sub.textContent = `🎮 ${f.activity}`;
+        else sub.textContent = f.online ? 'Çevrimiçi' : 'Çevrimdışı';
+
+        nameWrap.appendChild(nm);
+        nameWrap.appendChild(sub);
+        left.appendChild(dot);
+        left.appendChild(nameWrap);
+
+        const actions = document.createElement('div');
+        actions.className = 'sidebar-friend-actions';
+
+        if (f.roomId && f.roomId !== currentRoom) {
+          const joinBtn = document.createElement('button');
+          joinBtn.className = 'btn-xs accept';
+          joinBtn.textContent = 'Katıl';
+          joinBtn.title = `#${f.roomId} odasına katıl`;
+          joinBtn.addEventListener('click', () => joinRoom(f.roomId));
+          actions.appendChild(joinBtn);
+        } else if (f.online && f.socketId && currentRoom && f.roomId !== currentRoom) {
+          const invBtn = document.createElement('button');
+          invBtn.className = 'btn-xs accent';
+          invBtn.textContent = 'Davet';
+          invBtn.title = `#${currentRoom} odasına davet et`;
+          invBtn.addEventListener('click', () => {
+            socket.emit('send-request', { to: f.socketId, type: 'room-invite', roomId: currentRoom });
+          });
+          actions.appendChild(invBtn);
+        }
+
+        item.appendChild(left);
+        item.appendChild(actions);
+        sidebarFriendsList.appendChild(item);
+      }
+    }
+  }
+
+  // Also update modal Friends list
   friendsList.innerHTML = '';
-  if (!friends.size) {
+  if (!persistedFriends.length) {
     friendsList.innerHTML = '<div class="list-empty">Henüz ekli arkadaş yok.</div>';
     return;
   }
-  for (const [id, name] of friends.entries()) {
+  for (const f of persistedFriends) {
     const row = document.createElement('div');
     row.className = 'list-row';
+
+    const dot = !f.online ? '⚫' : f.status === 'dnd' ? '🔴' : f.status === 'idle' ? '🟡' : '🟢';
     const label = document.createElement('span');
-    label.textContent = `🟢 ${name}`;
-    const btn = document.createElement('button');
-    btn.className = 'btn-xs accent';
-    btn.textContent = 'Odaya Davet Et';
-    btn.addEventListener('click', () => {
-      if (!currentRoom) {
-        showToast('Önce bir sesli odaya katıl.');
-        return;
-      }
-      socket.emit('send-request', { to: id, type: 'room-invite', roomId: currentRoom });
-    });
+    label.textContent = `${dot} ${f.username}${f.roomId ? ` (#${f.roomId})` : ''}`;
+
+    const actions = document.createElement('div');
+    actions.className = 'list-row-actions';
+
+    if (f.online && f.socketId) {
+      const btn = document.createElement('button');
+      btn.className = 'btn-xs accent';
+      btn.textContent = 'Odaya Davet Et';
+      btn.addEventListener('click', () => {
+        if (!currentRoom) {
+          showToast('Önce bir sesli odaya katıl.');
+          return;
+        }
+        socket.emit('send-request', { to: f.socketId, type: 'room-invite', roomId: currentRoom });
+      });
+      actions.appendChild(btn);
+    }
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'btn-xs reject';
+    delBtn.textContent = 'Çıkar';
+    delBtn.addEventListener('click', () => removePersistentFriend(f.username));
+    actions.appendChild(delBtn);
+
     row.appendChild(label);
-    row.appendChild(btn);
+    row.appendChild(actions);
     friendsList.appendChild(row);
   }
 }
 
-function handleRequestDecision(req, accepted) {
+async function handleRequestDecision(req, accepted) {
   const idx = incomingRequests.findIndex((r) => r.requestId === req.requestId);
   if (idx !== -1) incomingRequests.splice(idx, 1);
 
-  if (socket) {
-    socket.emit('respond-request', {
-      to: req.fromId,
-      accepted,
-      type: req.type,
-      roomId: req.roomId
-    });
-  }
-
-  if (accepted) {
-    if (req.type === 'room-invite' && req.roomId) {
+  if (req.type === 'room-invite') {
+    if (socket && req.fromId) {
+      socket.emit('respond-request', {
+        to: req.fromId,
+        accepted,
+        type: req.type,
+        roomId: req.roomId
+      });
+    }
+    if (accepted && req.roomId) {
       usersModal.classList.add('hidden');
       joinRoom(req.roomId);
-    } else {
-      friends.set(req.fromId, req.fromUsername);
-      renderFriends();
-      showToast(`${req.fromUsername} arkadaş listene eklendi!`);
     }
+    renderIncomingRequests();
+    return;
   }
-  renderIncomingRequests();
+
+  // Persistent friend request -> save in DB
+  try {
+    const res = await fetch(`${getApiBase()}/api/friends/respond`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`
+      },
+      body: JSON.stringify({ requestId: req.requestId, accepted })
+    });
+    if (res.ok && accepted) {
+      showToast(`${req.fromUsername} arkadaş listene kalıcı olarak eklendi!`);
+    }
+  } catch {
+    // Ignore
+  }
+  await fetchFriendsAndRequests();
 }
 
 function renderSearchResults(results) {
   searchResultsList.innerHTML = '';
   if (!results.length) {
-    searchResultsList.innerHTML = '<div class="list-empty">Eşleşen çevrimiçi kullanıcı bulunamadı.</div>';
+    searchResultsList.innerHTML = '<div class="list-empty">Eşleşen kullanıcı bulunamadı.</div>';
     return;
   }
 
@@ -1119,33 +1295,43 @@ function renderSearchResults(results) {
     const row = document.createElement('div');
     row.className = 'list-row';
 
-    const dot = user.status === 'dnd' ? '🔴' : user.status === 'idle' ? '🟡' : '🟢';
+    const dot = !user.online ? '⚫' : user.status === 'dnd' ? '🔴' : user.status === 'idle' ? '🟡' : '🟢';
     const label = document.createElement('span');
     label.textContent = `${dot} ${user.username}${user.roomId ? ` (#${user.roomId})` : ''}`;
 
     const actions = document.createElement('div');
     actions.className = 'list-row-actions';
 
-    const friendBtn = document.createElement('button');
-    friendBtn.className = 'btn-xs accent';
-    friendBtn.textContent = 'İstek Gönder';
-    friendBtn.addEventListener('click', () => {
-      socket.emit('send-request', { to: user.id, type: 'friend' });
-    });
+    if (user.isFriend) {
+      const tag = document.createElement('span');
+      tag.className = 'muted';
+      tag.style.fontSize = '11px';
+      tag.textContent = '✓ Arkadaşın';
+      actions.appendChild(tag);
+    } else {
+      const friendBtn = document.createElement('button');
+      friendBtn.className = 'btn-xs accent';
+      friendBtn.textContent = 'Arkadaş Ekle';
+      friendBtn.addEventListener('click', () => {
+        sendPersistentFriendRequest(user.username);
+      });
+      actions.appendChild(friendBtn);
+    }
 
-    const inviteRoomBtn = document.createElement('button');
-    inviteRoomBtn.className = 'btn-xs accept';
-    inviteRoomBtn.textContent = 'Odaya Davet';
-    inviteRoomBtn.addEventListener('click', () => {
-      if (!currentRoom) {
-        showToast('Önce bir sesli odaya katıl.');
-        return;
-      }
-      socket.emit('send-request', { to: user.id, type: 'room-invite', roomId: currentRoom });
-    });
+    if (user.online && user.socketId) {
+      const inviteRoomBtn = document.createElement('button');
+      inviteRoomBtn.className = 'btn-xs accept';
+      inviteRoomBtn.textContent = 'Odaya Davet';
+      inviteRoomBtn.addEventListener('click', () => {
+        if (!currentRoom) {
+          showToast('Önce bir sesli odaya katıl.');
+          return;
+        }
+        socket.emit('send-request', { to: user.socketId, type: 'room-invite', roomId: currentRoom });
+      });
+      actions.appendChild(inviteRoomBtn);
+    }
 
-    actions.appendChild(friendBtn);
-    actions.appendChild(inviteRoomBtn);
     row.appendChild(label);
     row.appendChild(actions);
     searchResultsList.appendChild(row);
@@ -1249,10 +1435,13 @@ function connectSocket() {
     ]);
   });
 
-  socket.on('request-response', ({ fromId, fromUsername, accepted, type }) => {
+  socket.on('friends-updated', () => {
+    fetchFriendsAndRequests();
+  });
+
+  socket.on('request-response', ({ fromUsername, accepted, type }) => {
     if (accepted && type === 'friend') {
-      friends.set(fromId, fromUsername);
-      renderFriends();
+      fetchFriendsAndRequests();
     }
     showToast(
       accepted
@@ -1535,12 +1724,14 @@ function openAudioModal() {
 audioSettingsBtn.addEventListener('click', openAudioModal);
 openAudioTestTopBtn.addEventListener('click', openAudioModal);
 
-usersModalBtn.addEventListener('click', () => {
+function openUsersModal() {
   usersModal.classList.remove('hidden');
-  if (socket && socket.connected) {
-    socket.emit('search-users', { query: userSearchInput.value.trim() });
-  }
-});
+  fetchFriendsAndRequests();
+  searchRegisteredUsers(userSearchInput.value.trim());
+}
+
+usersModalBtn.addEventListener('click', openUsersModal);
+if (sidebarAddFriendBtn) sidebarAddFriendBtn.addEventListener('click', openUsersModal);
 
 document.querySelectorAll('.modal-close').forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -1596,14 +1787,12 @@ speakerSelect.addEventListener('change', async () => {
 });
 
 userSearchBtn.addEventListener('click', () => {
-  if (socket && socket.connected) {
-    socket.emit('search-users', { query: userSearchInput.value.trim() });
-  }
+  searchRegisteredUsers(userSearchInput.value.trim());
 });
 
 userSearchInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && socket && socket.connected) {
-    socket.emit('search-users', { query: userSearchInput.value.trim() });
+  if (e.key === 'Enter') {
+    searchRegisteredUsers(userSearchInput.value.trim());
   }
 });
 
@@ -1815,6 +2004,7 @@ function onAuthenticated(username, token, serverBase) {
 
   updateMeUI();
   connectSocket();
+  fetchFriendsAndRequests();
 }
 
 async function restoreSession() {
